@@ -20,6 +20,7 @@ import (
 	"github.com/nussjustin/httpsfv"
 
 	"github.com/nussjustin/httpcache/internal/cachecontrol"
+	"github.com/nussjustin/httpcache/internal/ioutil"
 )
 
 // CalculateAge calculates the age for a response as defined in RFC 9111, Section 4.2.3.
@@ -301,7 +302,7 @@ func requestDataFromRequest(req *http.Request, reqDirectives RequestDirectives, 
 		return o, nil
 	}
 
-	body, err := readBody(&req.Body, int(req.ContentLength))
+	body, err := ioutil.CloneBody(&req.Body, req.ContentLength)
 	if err != nil {
 		return nil, err
 	}

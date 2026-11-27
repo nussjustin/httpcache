@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nussjustin/httpcache/httpcacheutil"
+	"github.com/nussjustin/httpcache/internal/ioutil"
 )
 
 // Client wraps an existing [*net/http.Client] (or [http.DefaultClient]) adding caching of responses using a
@@ -214,7 +215,7 @@ func (c *Client) do(req *http.Request) (resp *http.Response, status Status, err 
 	respData := responseDataFromResponseWithoutBody(resp, respDirectives)
 
 	if c.Config.AllowsStoringResponse(reqData, respData) {
-		if respData.Body, err = readBody(&resp.Body, int(resp.ContentLength)); err != nil {
+		if respData.Body, err = ioutil.CloneBody(&resp.Body, resp.ContentLength); err != nil {
 			return nil, Status{}, err
 		}
 
