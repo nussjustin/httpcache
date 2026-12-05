@@ -190,7 +190,6 @@ func (c *Client) do(req *http.Request) (resp *http.Response, status Status, err 
 			Header:        http.Header{},
 			Body:          nil,
 			ContentLength: 0,
-			Trailer:       http.Header{},
 			Request:       req,
 			TLS:           req.TLS,
 		}

@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
-	"strconv"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -34,9 +34,20 @@ func headerEqual(a, b http.Header) bool {
 	return true
 }
 
-type errReader struct{}
+type errReader struct{ err error }
+
+func newBytesOrErrReader(body []byte, err error) io.Reader {
+	if err == nil {
+		return bytes.NewReader(body)
+	}
+	return errReader{err: err}
+}
 
 func (r errReader) Read([]byte) (n int, err error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+
 	return 0, errors.New("read error")
 }
 
@@ -95,114 +106,107 @@ func (t *testStore) Set(ctx context.Context, req *httpcache.RequestData, resp *h
 	return t.wrapped.Set(ctx, req, resp)
 }
 
-type reqOpt func(*http.Request)
+type testRequest struct {
+	Method    string
+	URL       url.URL
+	Header    http.Header
+	Body      []byte
+	BodyError error
+	Trailer   http.Header
+}
 
-func withReqBody(r io.Reader) reqOpt {
-	return func(req *http.Request) {
-		rc, ok := r.(io.ReadCloser)
-		if !ok {
-			rc = io.NopCloser(r)
+func (t *testRequest) HTTPRequest() *http.Request {
+	or := func(a, b string) string {
+		if a == "" {
+			return b
 		}
-		req.Body = rc
+		return a
 	}
-}
 
-func withReqHeader(name, value string) reqOpt {
-	return func(req *http.Request) {
-		req.Header.Add(name, value)
+	method := or(t.Method, http.MethodGet)
+
+	url_ := new(t.URL)
+	url_.Host = or(url_.Host, "localhost")
+	url_.Path = or(url_.Path, "/")
+	url_.Scheme = or(url_.Scheme, "https")
+
+	header := maps.Clone(t.Header)
+	if header == nil {
+		header = make(http.Header)
 	}
-}
 
-func withReqMethod(method string) reqOpt {
-	return func(req *http.Request) {
-		req.Method = method
-	}
-}
+	var getBody func() (io.ReadCloser, error)
+	var body io.ReadCloser
 
-func withReqUrl(urlStr string) reqOpt {
-	return func(req *http.Request) {
-		parsedURL, err := url.Parse(urlStr)
-		if err != nil {
-			panic(err)
+	if t.Body != nil {
+		getBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(newBytesOrErrReader(t.Body, t.BodyError)), nil
 		}
-		req.URL = parsedURL
+		body, _ = getBody()
+	}
+
+	trailer := maps.Clone(t.Trailer)
+
+	return &http.Request{
+		Method:  method,
+		URL:     url_,
+		Header:  header,
+		Body:    body,
+		GetBody: getBody,
+		Trailer: trailer,
 	}
 }
 
-func newReq(opts ...reqOpt) *http.Request {
-	req := &http.Request{Header: make(http.Header)}
-
-	opts = append(
-		[]reqOpt{
-			withReqMethod("GET"),
-			withReqUrl("http://example.com/"),
-		},
-		opts...,
-	)
-
-	for _, opt := range opts {
-		opt(req)
-	}
-
-	return req
+type testResponse struct {
+	StatusCode int
+	Header     http.Header
+	Body       []byte
+	BodyError  error
+	Trailer    http.Header
 }
 
-type respOpt func(*http.Response)
+func (t *testResponse) statusCode() int {
+	if t.StatusCode == 0 {
+		return http.StatusOK
+	}
+	return t.StatusCode
+}
 
-func withRespBody(r io.Reader) respOpt {
-	return func(resp *http.Response) {
-		resp.Body = io.NopCloser(r)
+func (t *testResponse) HTTPResponse(req *http.Request) *http.Response {
+	status := t.StatusCode
+	if status == 0 {
+		status = http.StatusOK
+	}
+
+	header := maps.Clone(t.Header)
+	if header == nil {
+		header = make(http.Header)
+	}
+
+	trailer := maps.Clone(t.Trailer)
+
+	return &http.Response{
+		Status:     http.StatusText(status),
+		StatusCode: status,
+		Header:     header,
+		Body:       io.NopCloser(newBytesOrErrReader(t.Body, t.BodyError)),
+		Trailer:    trailer,
+		Request:    req,
 	}
 }
 
-func withRespHeader(name, value string) respOpt {
-	return func(resp *http.Response) {
-		resp.Header.Add(name, value)
-	}
-}
-
-func withRespStatus(code int) respOpt {
-	return func(resp *http.Response) {
-		resp.Status = http.StatusText(code)
-		resp.StatusCode = code
-	}
-}
-
-// bodyclose:handled
-func newResp(opts ...respOpt) *http.Response {
-	resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}
-
-	opts = append(
-		[]respOpt{
-			withRespStatus(http.StatusOK),
-		},
-		opts...,
-	)
-
-	for _, opt := range opts {
-		opt(resp)
+func (t *testResponse) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	maps.Copy(w.Header(), t.Header)
+	maps.Copy(w.Header(), t.Trailer)
+	if keys := slices.Collect(maps.Keys(t.Trailer)); len(keys) != 0 {
+		w.Header()["Trailer"] = keys
 	}
 
-	return resp
-}
-
-func diffReader(tb testing.TB, r1 io.Reader, r2 io.Reader) string {
-	var b1, b2 []byte
-	var err error
-
-	if r1 != nil {
-		if b1, err = io.ReadAll(r1); err != nil {
-			tb.Fatalf("failed to read from r1: %s", err)
-		}
+	if t.StatusCode != 0 {
+		w.WriteHeader(t.StatusCode)
 	}
 
-	if r2 != nil {
-		if b2, err = io.ReadAll(r2); err != nil {
-			tb.Fatalf("failed to read from r2: %s", err)
-		}
-	}
-
-	return cmp.Diff(string(b1), string(b2))
+	_, _ = w.Write(t.Body)
 }
 
 func TestClient_Do(t *testing.T) {
@@ -217,55 +221,63 @@ func TestClient_Do(t *testing.T) {
 
 func testClientDo(t *testing.T, withCacheStatus bool) {
 	type transaction struct {
-		req                   *http.Request
-		resp                  *http.Response
-		respErr               error
-		failOnGet             bool
-		failOnStore           bool
-		wantCacheStatus       httpcache.Status
+		origReq *testRequest
+
+		forwardedReq        *testRequest
+		forwardedReqResp    *testResponse
+		forwardedReqRespErr bool
+
+		restoredResp *testResponse
+
+		storeFailOnGet   bool
+		storeFailOnStore bool
+
+		wantDetail            string
+		wantForwarded         httpcache.ForwardedReason
+		wantForwardedStatus   int
+		wantHit               bool
 		wantInvalidated       []string
 		wantInvalidatedGroups []string
-		wantStored            int
-		wantReq               *http.Request
-		wantResp              *http.Response
-		wantRespErr           bool
+		wantStored            bool
+		wantTTL               time.Duration
 	}
 
-	tests := []struct {
+	type testCase struct {
 		name   string
 		config httpcache.Config
 		txs    []transaction
-	}{
+	}
+
+	tests := []testCase{
 		{
 			name: "fresh cached response",
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    time.Minute,
+					origReq: &testRequest{},
+
+					restoredResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantReq: newReq(),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    time.Minute,
 				},
 			},
 		},
@@ -273,24 +285,22 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "expired response",
 			txs: []transaction{
 				{
-					req:             newReq(),
-					resp:            newResp(withRespHeader("Cache-Control", "public, max-age=60")),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq:         newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{},
+
+					forwardedReq:     &testRequest{},
+					forwardedReqResp: &testResponse{Header: http.Header{"Cache-Control": []string{"public, max-age=60"}}},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req:             newReq(),
-					resp:            newResp(withRespHeader("Cache-Control", "public, max-age=60")),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq:         newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Transaction-Id", "1")),
+					origReq: &testRequest{},
+
+					forwardedReq:     &testRequest{},
+					forwardedReqResp: &testResponse{Header: http.Header{"Cache-Control": []string{"public, max-age=60"}}},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -298,43 +308,55 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "stale cached response validated by etag",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my tag"`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my tag"`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my tag"`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					resp: newResp(withRespStatus(http.StatusNotModified)),
-					wantCacheStatus: httpcache.Status{
-						Cache:           "my-cache",
-						Detail:          "hit",
-						Forwarded:       httpcache.ForwardedReasonStale,
-						ForwardedStatus: http.StatusNotModified,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my tag"`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+							"If-None-Match": []string{`"my tag"`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						StatusCode: http.StatusNotModified,
+					},
+
+					restoredResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my tag"`},
+						},
+					},
+
+					wantDetail:          "hit",
+					wantForwarded:       httpcache.ForwardedReasonStale,
+					wantForwardedStatus: http.StatusNotModified,
 				},
 			},
 		},
@@ -342,43 +364,55 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "stale cached response validated by weak etag",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `W/"my tag"`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `W/"my tag"`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`W/"my tag"`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					resp: newResp(withRespStatus(http.StatusNotModified)),
-					wantCacheStatus: httpcache.Status{
-						Cache:           "my-cache",
-						Detail:          "hit",
-						Forwarded:       httpcache.ForwardedReasonStale,
-						ForwardedStatus: http.StatusNotModified,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `W/"my tag"`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+							"If-None-Match": []string{`"my tag"`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						StatusCode: http.StatusNotModified,
+					},
+
+					restoredResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`W/"my tag"`},
+						},
+					},
+
+					wantDetail:          "hit",
+					wantForwarded:       httpcache.ForwardedReasonStale,
+					wantForwardedStatus: http.StatusNotModified,
 				},
 			},
 		},
@@ -386,36 +420,49 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "failed validation by etag",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my tag"`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my tag"`),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my tag"`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"other tag"`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonStale, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"other tag"`),
-						withRespHeader("Transaction-Id", "1")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+							"If-None-Match": []string{`"my tag"`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"other tag"`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonStale,
+					wantStored:    true,
 				},
 			},
 		},
@@ -423,43 +470,55 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "stale cached response validated by last-modified",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					resp: newResp(withRespStatus(http.StatusNotModified)),
-					wantCacheStatus: httpcache.Status{
-						Cache:           "my-cache",
-						Detail:          "hit",
-						Forwarded:       httpcache.ForwardedReasonStale,
-						ForwardedStatus: http.StatusNotModified,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control":     []string{"max-stale=30"},
+							"If-Modified-Since": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						StatusCode: http.StatusNotModified,
+					},
+
+					restoredResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=60"},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantDetail:          "hit",
+					wantForwarded:       httpcache.ForwardedReasonStale,
+					wantForwardedStatus: http.StatusNotModified,
 				},
 			},
 		},
@@ -467,36 +526,49 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "failed validation by last-modified",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Last-Modified", `Mon, 03 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonStale, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Last-Modified", `Mon, 03 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "1")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control":     []string{"max-stale=30"},
+							"If-Modified-Since": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Last-Modified": []string{`Mon, 03 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonStale,
+					wantStored:    true,
 				},
 			},
 		},
@@ -504,48 +576,58 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "stale cached response validated by etag and last-modified",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my etag"`},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					resp: newResp(withRespStatus(http.StatusNotModified)),
-					wantCacheStatus: httpcache.Status{
-						Cache:           "my-cache",
-						Detail:          "hit",
-						Forwarded:       httpcache.ForwardedReasonStale,
-						ForwardedStatus: http.StatusNotModified,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
 					},
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control":     []string{"max-stale=30"},
+							"If-Modified-Since": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+							"If-None-Match":     []string{`"my etag"`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						StatusCode: http.StatusNotModified,
+					},
+
+					restoredResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my etag"`},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantDetail:          "hit",
+					wantForwarded:       httpcache.ForwardedReasonStale,
+					wantForwardedStatus: http.StatusNotModified,
 				},
 			},
 		},
@@ -553,42 +635,52 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "failed validation by etag only",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my etag"`},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"other etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonStale, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"other etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "1")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control":     []string{"max-stale=30"},
+							"If-Modified-Since": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+							"If-None-Match":     []string{`"my etag"`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"other etag"`},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonStale,
+					wantStored:    true,
 				},
 			},
 		},
@@ -596,42 +688,52 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "failed validation by last-modified only",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my etag"`},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 03 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonStale, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 03 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "1")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control":     []string{"max-stale=30"},
+							"If-Modified-Since": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+							"If-None-Match":     []string{`"my etag"`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my etag"`},
+							"Last-Modified": []string{`Mon, 03 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonStale,
+					wantStored:    true,
 				},
 			},
 		},
@@ -639,42 +741,52 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "failed validation by etag and last-modified",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my etag"`),
-						withRespHeader("Last-Modified", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my etag"`},
+							"Last-Modified": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"other etag"`),
-						withRespHeader("Last-Modified", `Mon, 03 Jan 2006 15:04:05 GMT`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonStale, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-Modified-Since", `Mon, 02 Jan 2006 15:04:05 GMT`),
-						withReqHeader("If-None-Match", `"my etag"`)),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"other etag"`),
-						withRespHeader("Last-Modified", `Mon, 03 Jan 2006 15:04:05 GMT`),
-						withRespHeader("Transaction-Id", "1")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control":     []string{"max-stale=30"},
+							"If-Modified-Since": []string{`Mon, 02 Jan 2006 15:04:05 GMT`},
+							"If-None-Match":     []string{`"my etag"`},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"other etag"`},
+							"Last-Modified": []string{`Mon, 03 Jan 2006 15:04:05 GMT`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonStale,
+					wantStored:    true,
 				},
 			},
 		},
@@ -682,42 +794,59 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "only if cached",
 			txs: []transaction{
 				{
-					req: newReq(withReqHeader("Cache-Control", "only-if-cached")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Detail:    "miss",
-						Forwarded: httpcache.ForwardedReasonMiss,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"only-if-cached"},
+						},
 					},
-					wantResp: newResp(
-						withRespStatus(http.StatusGatewayTimeout)),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"only-if-cached"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						StatusCode: http.StatusGatewayTimeout,
+					},
+
+					wantDetail:    "miss",
+					wantForwarded: httpcache.ForwardedReasonMiss,
 				},
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "1")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(withReqHeader("Cache-Control", "only-if-cached")),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    time.Minute,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"only-if-cached"},
+						},
 					},
-					wantReq: newReq(),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "1")),
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"only-if-cached"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    time.Minute,
 				},
 			},
 		},
@@ -725,18 +854,17 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "no-store response",
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120, no-store")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Detail:    "miss",
-						Forwarded: httpcache.ForwardedReasonMiss,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120, no-store"},
+						},
 					},
-					wantStored: 0,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120, no-store"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantDetail:    "miss",
+					wantForwarded: httpcache.ForwardedReasonMiss,
 				},
 			},
 		},
@@ -744,37 +872,33 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "uncacheable headers removed",
 			txs: []transaction{
 				{
-					req: newReq(),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Connection", "close"),
-						withRespHeader("Proxy-Authenticate", "Basis")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control":      []string{"public, max-age=120"},
+							"Proxy-Authenticate": []string{"Basis"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Connection", "close"),
-						withRespHeader("Proxy-Authenticate", "Basis"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    time.Minute,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantReq: newReq(),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    time.Minute,
 				},
 			},
 		},
@@ -782,15 +906,21 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "unsupported method",
 			txs: []transaction{
 				{
-					req:             newReq(withReqMethod("POST")),
-					resp:            newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMethod},
-					wantInvalidated: []string{"http://example.com/"},
-					wantStored:      0,
-					wantReq:         newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Method: "POST",
+					},
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					wantForwarded:   httpcache.ForwardedReasonMethod,
+					wantInvalidated: []string{"https://localhost/"},
 				},
 			},
 		},
@@ -801,15 +931,22 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			},
 			txs: []transaction{
 				{
-					req:             newReq(withReqMethod("POST")),
-					resp:            newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantInvalidated: []string{"http://example.com/"},
-					wantStored:      1,
-					wantReq:         newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Method: "POST",
+					},
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					wantForwarded:   httpcache.ForwardedReasonMiss,
+					wantInvalidated: []string{"https://localhost/"},
+					wantStored:      true,
 				},
 			},
 		},
@@ -817,76 +954,84 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "request with body",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=240")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("second request body"))),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("second request body"),
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("second request body"))),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "1")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("second request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("second request body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    time.Minute,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("second request body"),
 					},
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "1")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("second request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    time.Minute,
 				},
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    time.Minute,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
 					},
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					wantResp: newResp(
-						withRespHeader("Age", "180"),
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"180"},
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    time.Minute,
 				},
 			},
 		},
@@ -897,59 +1042,66 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			},
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=240")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    3 * time.Minute,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
 					},
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("first request body"))),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("first request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    3 * time.Minute,
 				},
 				// Different body, but response should still come from cache
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("second request body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    2 * time.Minute,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("second request body"),
 					},
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("second request body"))),
-					wantResp: newResp(
-						withRespHeader("Age", "120"),
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("second request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"120"},
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    2 * time.Minute,
 				},
 			},
 		},
@@ -957,53 +1109,60 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "request with body on default ignored method",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqBody(strings.NewReader("first request body"))),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=240")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Body: []byte("first request body"),
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqBody(strings.NewReader("first request body"))),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Body: []byte("first request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqBody(strings.NewReader("first request body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    3 * time.Minute,
+					origReq: &testRequest{
+						Body: []byte("first request body"),
 					},
-					wantReq: newReq(
-						withReqBody(strings.NewReader("first request body"))),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Body: []byte("first request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    3 * time.Minute,
 				},
 				// Different body, but response should still come from cache
 				{
-					req: newReq(
-						withReqBody(strings.NewReader("second request body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    2 * time.Minute,
+					origReq: &testRequest{
+						Body: []byte("second request body"),
 					},
-					wantReq: newReq(
-						withReqBody(strings.NewReader("second request body"))),
-					wantResp: newResp(
-						withRespHeader("Age", "120"),
-						withRespHeader("Cache-Control", "public, max-age=240"),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Body: []byte("second request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"120"},
+							"Cache-Control": []string{"public, max-age=240"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    2 * time.Minute,
 				},
 			},
 		},
@@ -1011,14 +1170,24 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "expect header set",
 			txs: []transaction{
 				{
-					req:             newReq(withReqHeader("Expect", "")),
-					resp:            newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonRequest},
-					wantStored:      0,
-					wantReq:         newReq(withReqHeader("Expect", "")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Expect": []string{"100-continue"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Expect": []string{"100-continue"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonRequest,
 				},
 			},
 		},
@@ -1026,11 +1195,10 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "request error",
 			txs: []transaction{
 				{
-					req:         newReq(),
-					respErr:     errors.New("test error"),
-					wantStored:  0,
-					wantReq:     newReq(),
-					wantRespErr: true,
+					origReq: &testRequest{},
+
+					forwardedReq:        &testRequest{},
+					forwardedReqRespErr: true,
 				},
 			},
 		},
@@ -1038,29 +1206,37 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "request error on validation",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my tag"`)),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=60"),
-						withRespHeader("Etag", `"my tag"`),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+
+					forwardedReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+						},
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=60"},
+							"Etag":          []string{`"my tag"`},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					respErr: errors.New("test error"),
-					wantReq: newReq(
-						withReqHeader("Cache-Control", "max-stale=30"),
-						withReqHeader("If-None-Match", `"my tag"`)),
-					wantRespErr: true,
+					origReq: &testRequest{
+						Header: http.Header{
+							"Cache-Control": []string{"max-stale=30"},
+							"If-None-Match": []string{`"my tag"`},
+						},
+					},
+
+					forwardedReq:        &testRequest{},
+					forwardedReqRespErr: true,
 				},
 			},
 		},
@@ -1068,25 +1244,32 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "error when retrieving from store",
 			txs: []transaction{
 				{
-					req:             newReq(),
-					resp:            newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq:         newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req:             newReq(),
-					resp:            newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					failOnGet:       true,
-					wantCacheStatus: httpcache.Status{Cache: "my-cache", Forwarded: httpcache.ForwardedReasonMiss, Stored: true},
-					wantStored:      1,
-					wantReq:         newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "1")),
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+					},
+
+					storeFailOnGet: true,
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -1094,19 +1277,20 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "error when storing",
 			txs: []transaction{
 				{
-					req:         newReq(),
-					resp:        newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					failOnStore: true,
-					wantStored:  1,
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Detail:    "miss",
-						Forwarded: httpcache.ForwardedReasonMiss,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantReq: newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					storeFailOnStore: true,
+
+					wantStored:    true,
+					wantDetail:    "miss",
+					wantForwarded: httpcache.ForwardedReasonMiss,
 				},
 			},
 		},
@@ -1114,23 +1298,11 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "error when reading request body",
 			txs: []transaction{
 				{
-					req:         newReq(withReqMethod("QUERY"), withReqBody(errReader{})),
-					resp:        newResp(),
-					wantReq:     newReq(withReqMethod("QUERY"), withReqBody(errReader{})),
-					wantResp:    newResp(),
-					wantRespErr: true,
-				},
-			},
-		},
-		{
-			name: "error when reading response body",
-			txs: []transaction{
-				{
-					req:         newReq(),
-					resp:        newResp(withRespBody(errReader{})),
-					wantReq:     newReq(),
-					wantResp:    newResp(withRespBody(errReader{})),
-					wantRespErr: true,
+					origReq: &testRequest{
+						Method:    "QUERY",
+						Body:      []byte("request body"),
+						BodyError: errors.New("failed to read body"),
+					},
 				},
 			},
 		},
@@ -1139,32 +1311,32 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			config: httpcache.Config{HeuristicFreshnessLifetime: 2 * time.Minute},
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(),
-					wantCacheStatus: httpcache.Status{
-						Cache:  "my-cache",
-						Detail: "hit",
-						Hit:    true,
-						TTL:    time.Minute,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public"},
+						},
 					},
-					wantReq: newReq(),
-					wantResp: newResp(
-						withRespHeader("Age", "60"),
-						withRespHeader("Cache-Control", "public"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    time.Minute,
 				},
 			},
 		},
@@ -1172,44 +1344,43 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response invalidated",
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req:  newReq(withReqMethod("POST")),
-					resp: newResp(),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
-					wantInvalidated: []string{"http://example.com/"},
-					wantReq:         newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Transaction-Id", "1")),
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{},
+
+					wantForwarded:   httpcache.ForwardedReasonMethod,
+					wantInvalidated: []string{"https://localhost/"},
 				},
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "2")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -1220,19 +1391,18 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			}},
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantInvalidated: []string{"http://example.com/"},
-					wantStored:      1,
-					wantReq:         newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded:   httpcache.ForwardedReasonMiss,
+					wantInvalidated: []string{"https://localhost/"},
+					wantStored:      true,
 				},
 			},
 		},
@@ -1240,58 +1410,60 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response invalidated with content-location and location",
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(withReqMethod("POST")),
-					resp: newResp(
-						withRespHeader("Content-Location", "http://example.com/content-location-1"),
-						withRespHeader("Content-Location", "http://example.com/content-location-2"),
-						withRespHeader("Location", "http://example.com/location-1"),
-						withRespHeader("Location", "http://example.com/location-2")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Content-Location": []string{
+								"https://localhost/content-location-1",
+								"https://localhost/content-location-2",
+							},
+							"Location": []string{
+								"https://localhost/location-1",
+								"https://localhost/location-2",
+							},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMethod,
 					wantInvalidated: []string{
-						"http://example.com/",
-						"http://example.com/content-location-1",
-						"http://example.com/content-location-2",
-						"http://example.com/location-1",
-						"http://example.com/location-2",
+						"https://localhost/",
+						"https://localhost/content-location-1",
+						"https://localhost/content-location-2",
+						"https://localhost/location-1",
+						"https://localhost/location-2",
 					},
-					wantReq: newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Content-Location", "http://example.com/content-location-1"),
-						withRespHeader("Content-Location", "http://example.com/content-location-2"),
-						withRespHeader("Location", "http://example.com/location-1"),
-						withRespHeader("Location", "http://example.com/location-2"),
-						withRespHeader("Transaction-Id", "1")),
 				},
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "2")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -1299,60 +1471,60 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response invalidation skips invalid content-location and location",
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(withReqMethod("POST")),
-					resp: newResp(
-						withRespHeader("Content-Location", "invalid\x00"),
-						withRespHeader("Content-Location", "http://example.com/content-location-2"),
-						withRespHeader("Content-Location", "http://example.com:99999/content-location-3"),
-						withRespHeader("Location", "invalid\x00"),
-						withRespHeader("Location", "http://example.com/location-2"),
-						withRespHeader("Location", "http://example.com:99999/location-2")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Content-Location": []string{
+								"://://://",
+								"https://localhost/content-location-2",
+								"https://localhost:99999/content-location-3",
+							},
+							"Location": []string{
+								"://://://",
+								"https://localhost/location-2",
+								"https://localhost:99999/location-2",
+							},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMethod,
 					wantInvalidated: []string{
-						"http://example.com/",
-						"http://example.com/content-location-2",
-						"http://example.com/location-2",
+						"https://localhost/",
+						"https://localhost/content-location-2",
+						"https://localhost/location-2",
 					},
-					wantReq: newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Content-Location", "invalid\x00"),
-						withRespHeader("Content-Location", "http://example.com/content-location-2"),
-						withRespHeader("Content-Location", "http://example.com:99999/content-location-3"),
-						withRespHeader("Location", "invalid\x00"),
-						withRespHeader("Location", "http://example.com/location-2"),
-						withRespHeader("Location", "http://example.com:99999/location-2"),
-						withRespHeader("Transaction-Id", "1")),
 				},
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "2")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -1360,55 +1532,59 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response invalidation ignores content-location and location with other origins",
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(withReqMethod("POST")),
-					resp: newResp(
-						withRespHeader("Content-Location", "http://example.org/content-location-1"),
-						withRespHeader("Location", "https://example.com/location-1"),
-						withRespHeader("Location", "http://example.com:80/location-2"),
-						withRespHeader("Location", "http://example.com:1080/location-2")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Content-Location": []string{
+								"https://other/content-location-1",
+							},
+							"Location": []string{
+								"https://localhost/location-1",
+								"https://localhost:443/location-2",
+								"https://localhost:10443/location-2",
+								"http://localhost/location-3",
+							},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMethod,
 					wantInvalidated: []string{
-						"http://example.com/",
-						"http://example.com:80/location-2",
+						"https://localhost/",
+						"https://localhost/location-1",
+						"https://localhost:443/location-2",
 					},
-					wantReq: newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Content-Location", "http://example.org/content-location-1"),
-						withRespHeader("Location", "https://example.com/location-1"),
-						withRespHeader("Location", "http://example.com:80/location-2"),
-						withRespHeader("Location", "http://example.com:1080/location-2"),
-						withRespHeader("Transaction-Id", "1")),
 				},
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "2")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -1416,31 +1592,31 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response not invalidated on error",
 			txs: []transaction{
 				{
-					req:  newReq(),
-					resp: newResp(withRespHeader("Cache-Control", "public, max-age=120")),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
 					},
-					wantStored: 1,
-					wantReq:    newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Transaction-Id", "0")),
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 				{
-					req: newReq(withReqMethod("POST")),
-					resp: newResp(
-						withRespStatus(http.StatusNotFound)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
-					wantReq: newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespStatus(http.StatusNotFound),
-						withRespHeader("Transaction-Id", "1")),
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						StatusCode: http.StatusNotFound,
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMethod,
 				},
 			},
 		},
@@ -1448,21 +1624,23 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response invalidated for cache groups",
 			txs: []transaction{
 				{
-					req: newReq(withReqMethod("POST")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `"group-a";parameter=ignored, "group-b"`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
-					wantInvalidated:       []string{"http://example.com/"},
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control":            []string{"public, max-age=120"},
+							"Cache-Group-Invalidation": []string{`"group-a";parameter=ignored, "group-b"`},
+						},
+					},
+
+					wantForwarded:         httpcache.ForwardedReasonMethod,
+					wantInvalidated:       []string{"https://localhost/"},
 					wantInvalidatedGroups: []string{"group-a", "group-b"},
-					wantReq:               newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `"group-a";parameter=ignored, "group-b"`),
-						withRespHeader("Transaction-Id", "0")),
 				},
 			},
 		},
@@ -1473,23 +1651,20 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			}},
 			txs: []transaction{
 				{
-					req: newReq(),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `"group-a", "group-b"`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control":            []string{"public, max-age=120"},
+							"Cache-Group-Invalidation": []string{`"group-a", "group-b"`},
+						},
 					},
-					wantInvalidated:       []string{"http://example.com/"},
+
+					wantForwarded:         httpcache.ForwardedReasonMiss,
+					wantInvalidated:       []string{"https://localhost/"},
 					wantInvalidatedGroups: []string{"group-a", "group-b"},
-					wantStored:            1,
-					wantReq:               newReq(),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `"group-a", "group-b"`),
-						withRespHeader("Transaction-Id", "0")),
+					wantStored:            true,
 				},
 			},
 		},
@@ -1497,20 +1672,22 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response not invalidated for invalid cache group header",
 			txs: []transaction{
 				{
-					req: newReq(withReqMethod("POST")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `("list")`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
-					wantInvalidated: []string{"http://example.com/"},
-					wantReq:         newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `("list")`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control":            []string{"public, max-age=120"},
+							"Cache-Group-Invalidation": []string{`("list")`},
+						},
+					},
+
+					wantForwarded:   httpcache.ForwardedReasonMethod,
+					wantInvalidated: []string{"https://localhost/"},
 				},
 			},
 		},
@@ -1518,20 +1695,22 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "response not invalidated for invalid cache groups",
 			txs: []transaction{
 				{
-					req: newReq(withReqMethod("POST")),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `"valid-1", invalid, "valid-2"`)),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMethod,
+					origReq: &testRequest{
+						Method: "POST",
 					},
-					wantInvalidated: []string{"http://example.com/"},
-					wantReq:         newReq(withReqMethod("POST")),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespHeader("Cache-Group-Invalidation", `"valid-1", invalid, "valid-2"`),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "POST",
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control":            []string{"public, max-age=120"},
+							"Cache-Group-Invalidation": []string{`"valid-1", invalid, "valid-2"`},
+						},
+					},
+
+					wantForwarded:   httpcache.ForwardedReasonMethod,
+					wantInvalidated: []string{"https://localhost/"},
 				},
 			},
 		},
@@ -1540,25 +1719,24 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "body from bytes.Buffer",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(bytes.NewBufferString("request body"))),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespBody(bytes.NewBufferString("response body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("request body"),
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(bytes.NewBufferString("request body"))),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespBody(bytes.NewBufferString("response body")),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+						Body: []byte("response body"),
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -1566,25 +1744,24 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "body from bytes.Reader",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(bytes.NewReader([]byte("request body")))),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespBody(bytes.NewReader([]byte("response body")))),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("request body"),
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(bytes.NewReader([]byte("request body")))),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespBody(bytes.NewReader([]byte("response body"))),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+						Body: []byte("response body"),
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
@@ -1592,121 +1769,198 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 			name: "body from strings.Reader",
 			txs: []transaction{
 				{
-					req: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("request body"))),
-					resp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespBody(strings.NewReader("response body"))),
-					wantCacheStatus: httpcache.Status{
-						Cache:     "my-cache",
-						Forwarded: httpcache.ForwardedReasonMiss,
-						Stored:    true,
+					origReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("request body"),
 					},
-					wantStored: 1,
-					wantReq: newReq(
-						withReqMethod("QUERY"),
-						withReqBody(strings.NewReader("request body"))),
-					wantResp: newResp(
-						withRespHeader("Cache-Control", "public, max-age=120"),
-						withRespBody(strings.NewReader("response body")),
-						withRespHeader("Transaction-Id", "0")),
+
+					forwardedReq: &testRequest{
+						Method: "QUERY",
+						Body:   []byte("request body"),
+					},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public, max-age=120"},
+						},
+						Body: []byte("response body"),
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
 				},
 			},
 		},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				tt.config.AddCacheStatus = withCacheStatus
 				tt.config.Name = "my-cache"
+
+				if withCacheStatus {
+					tt.config.AddCacheStatus = true
+				}
 
 				var sharedStore memstore.Store
 
 				for i, tx := range tt.txs {
-					if tx.resp != nil {
-						tx.resp.Header.Set("Transaction-Id", strconv.Itoa(i))
-					}
-
 					store := &testStore{
 						wrapped:     &sharedStore,
-						failOnGet:   tx.failOnGet,
-						failOnStore: tx.failOnStore,
+						failOnGet:   tx.storeFailOnGet,
+						failOnStore: tx.storeFailOnStore,
+					}
+
+					server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+						if tx.forwardedReq == nil {
+							t.Errorf("Tx %d: unexpected request", i)
+							return
+						}
+
+						if tx.forwardedReqRespErr {
+							c, _, err := http.NewResponseController(w).Hijack()
+							if err != nil {
+								t.Errorf("failed to hijack connection: %v", err)
+								return
+							}
+							_ = c.Close()
+							return
+						}
+
+						wantReq := tx.forwardedReq.HTTPRequest()
+
+						if got, want := req.Method, wantReq.Method; got != want {
+							t.Errorf("Tx %d: Server: got method = %s, want %s", i, got, want)
+						}
+
+						if got, want := wantReq.URL.ResolveReference(req.URL).String(), wantReq.URL.String(); got != want {
+							t.Errorf("Tx %d: Server: got URL = %s, want %s", i, got, want)
+						}
+
+						// Added by net/http
+						req.Header.Del("Accept-Encoding")
+						req.Header.Del("Content-Length")
+						req.Header.Del("User-Agent")
+
+						if diff := cmp.Diff(wantReq.Header, req.Header); diff != "" {
+							t.Errorf("Tx %d: Server: header mismatch (-want +got):\n%s", i, diff)
+						}
+
+						gotBody, err := io.ReadAll(req.Body)
+						if err != nil {
+							t.Errorf("Tx %d: Server: failed to read body: %s", i, err)
+						}
+
+						if diff := cmp.Diff(string(tx.forwardedReq.Body), string(gotBody)); diff != "" {
+							t.Errorf("Tx %d: Server: body mismatch (-want +got):\n%s", i, diff)
+						}
+
+						if diff := cmp.Diff(wantReq.Trailer, req.Trailer); diff != "" {
+							t.Errorf("Tx %d: Server: trailer mismatch (-want +got):\n%s", i, diff)
+						}
+
+						tx.forwardedReqResp.ServeHTTP(w, req)
+					}))
+
+					wantResp := tx.forwardedReqResp
+
+					// Stale cache entry that was validated
+					if tx.restoredResp != nil {
+						wantResp = tx.restoredResp
 					}
 
 					resp, err := (&httpcache.Client{
-						Config: tt.config,
-						Store:  store,
-						HTTPClient: &http.Client{
-							Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-								if got, want := req.Method, tx.wantReq.Method; got != want {
-									t.Errorf("Tx %d: Do() Request.Method = %s, want %s", i, got, want)
-								}
+						Config:     tt.config,
+						HTTPClient: server.Client(),
+						Store:      store,
+					}).Do(tx.origReq.HTTPRequest().WithContext(t.Context()))
+					if err != nil {
+						if errors.Is(err, tx.origReq.BodyError) {
+							continue
+						}
 
-								if got, want := req.Header, tx.wantReq.Header; !headerEqual(got, want) {
-									t.Errorf("Tx %d: Do() Request.Header = %#v, want %#v", i, got, want)
-								}
+						if wantResp != nil && errors.Is(err, wantResp.BodyError) {
+							continue
+						}
 
-								if diff := diffReader(t, tx.wantReq.Body, req.Body); diff != "" {
-									t.Errorf("Tx %d: Do() Request.Body mismatch (-want +got):\n%s", i, diff)
-								}
+						if !tx.wantHit && tx.forwardedReqRespErr {
+							continue
+						}
 
-								if tx.respErr != nil {
-									return nil, tx.respErr
-								}
+						t.Fatalf("Tx %d: Client: got error: %s", i, err)
+					} else if tx.forwardedReqRespErr {
+						t.Fatalf("Tx %d: Client: expected error, got none", i)
+					}
 
-								if tx.resp == nil {
-									t.Fatalf("Tx %d: no response defined for transaction", i)
-								}
+					var respBody []byte
 
-								tx.resp.Request = req
-
-								return tx.resp, nil
-							}),
-						},
-					}).Do(tx.req)
-
-					if resp != nil && resp.Body != nil {
+					if resp.Body != nil {
+						respBody, err = io.ReadAll(resp.Body)
+						if err != nil && wantResp.BodyError == nil {
+							t.Errorf("Tx %d: Client: failed to read response body: %v", i, err)
+						} else if !errors.Is(err, wantResp.BodyError) {
+							t.Errorf("Tx %d: Client: got error %v when reading response body, want %v", i, err, wantResp.BodyError)
+						}
 						_ = resp.Body.Close()
 					}
 
-					if (err != nil) != tx.wantRespErr {
-						t.Errorf("Tx %d: Do() error = %v, wantErr = %v", i, err, tx.wantRespErr)
-						return
+					if got, want := resp.StatusCode, wantResp.statusCode(); got != want {
+						t.Errorf("Tx %d: Client: got status code = %d, want %d", i, got, want)
 					}
 
-					if !tx.wantRespErr {
-						if got, want := resp.StatusCode, tx.wantResp.StatusCode; got != want {
-							t.Errorf("Tx %d: Do() Response.StatusCode = %d, want %d", i, got, want)
+					wantRespHeader := maps.Clone(wantResp.Header)
+					if wantRespHeader == nil {
+						wantRespHeader = http.Header{}
+					}
+
+					if withCacheStatus {
+						wantCacheStatus, err := (&httpcache.Status{
+							Cache:           "my-cache",
+							Detail:          tx.wantDetail,
+							Forwarded:       tx.wantForwarded,
+							ForwardedStatus: tx.wantForwardedStatus,
+							Hit:             tx.wantHit,
+							Stored:          tx.wantStored && !tx.storeFailOnStore,
+							TTL:             tx.wantTTL,
+						}).AppendText(nil)
+						if err != nil {
+							t.Fatalf("failed to generate Cache-Status header: %s", err)
 						}
 
-						wantRespHeader := tx.wantResp.Header
+						wantRespHeader = wantRespHeader.Clone()
+						wantRespHeader.Add("Cache-Status", string(wantCacheStatus))
+					}
 
-						if withCacheStatus && tx.wantCacheStatus != (httpcache.Status{}) {
-							wantCacheStatus, err := tx.wantCacheStatus.AppendText(nil)
-							if err != nil {
-								t.Fatal(err)
-							}
+					// Added by net/http
+					resp.Header.Del("Content-Length")
+					resp.Header.Del("Content-Type")
+					resp.Header.Del("Date")
 
-							wantRespHeader = wantRespHeader.Clone()
-							wantRespHeader.Add("Cache-Status", string(wantCacheStatus))
-						}
+					if diff := cmp.Diff(wantRespHeader, resp.Header); diff != "" {
+						t.Errorf("Tx %d: Client: header mismatch (-want +got):\n%s", i, diff)
+					}
 
-						if got, want := resp.Header, wantRespHeader; want != nil && !headerEqual(got, want) {
-							t.Errorf("Tx %d: Do() Response.Header = %#v, want %#v", i, got, want)
-						}
+					if diff := cmp.Diff(string(wantResp.Body), string(respBody)); diff != "" {
+						t.Errorf("Tx %d: Client: body mismatch (-want +got):\n%s", i, diff)
+					}
 
-						if diff := diffReader(t, tx.wantResp.Body, resp.Body); diff != "" {
-							t.Errorf("Tx %d: Do() Response.Body mismatch (-want +got):\n%s", i, diff)
-						}
+					if diff := cmp.Diff(wantResp.Trailer, resp.Trailer); diff != "" {
+						t.Errorf("Tx %d: Client: trailer mismatch (-want +got):\n%s", i, diff)
+					}
 
-						if got, want := store.invalidated, tx.wantInvalidated; !slices.Equal(got, want) {
-							t.Errorf("Tx %d: Do() got Store.Invalidate calls = %v, want %v", i, got, want)
-						}
+					if diff := cmp.Diff(tx.wantInvalidated, store.invalidated); diff != "" {
+						t.Errorf("Tx %d: Store: invalidated mismatch (-want +got):\n%s", i, diff)
+					}
 
-						if got, want := store.stored, tx.wantStored; got != want {
-							t.Errorf("Tx %d: Do() got Store.Set calls = %v, want %v", i, got, want)
-						}
+					if diff := cmp.Diff(tx.wantInvalidatedGroups, store.invalidatedGroups); diff != "" {
+						t.Errorf("Tx %d: Store: invalidated groups mismatch (-want +got):\n%s", i, diff)
+					}
+
+					if tx.wantStored && store.stored != 1 {
+						t.Errorf("Tx %d: Store: got stored = %v, want %v", i, store.stored, 1)
+					}
+
+					if !tx.wantStored && store.stored != 0 {
+						t.Errorf("Tx %d: Store: got stored = %v, want %v", i, store.stored, 0)
 					}
 
 					synctest.Sleep(time.Minute)
@@ -1740,10 +1994,13 @@ func (s *dummyStore) Set(_ context.Context, _ *httpcache.RequestData, _ *httpcac
 
 func BenchmarkClient_Do(b *testing.B) {
 	b.Run("cache hit", func(b *testing.B) {
-		req := newReq(
-			withReqMethod("QUERY"),
-			withReqHeader("Cache-Control", "no-cache"),
-			withReqBody(strings.NewReader("request body")))
+		req := (&testRequest{
+			Method: "QUERY",
+			Header: http.Header{
+				"Cache-Control": []string{"no-cache"},
+			},
+			Body: []byte("request body"),
+		}).HTTPRequest()
 
 		store := &dummyStore{
 			resp: &httpcache.ResponseData{
@@ -1780,14 +2037,21 @@ func BenchmarkClient_Do(b *testing.B) {
 	})
 
 	b.Run("cache miss", func(b *testing.B) {
-		req := newReq(
-			withReqMethod("QUERY"),
-			withReqHeader("Cache-Control", "no-cache"),
-			withReqBody(strings.NewReader("request body")))
+		req := (&testRequest{
+			Method: "QUERY",
+			Header: http.Header{
+				"Cache-Control": []string{"no-cache"},
+			},
+			Body: []byte("request body"),
+		}).HTTPRequest()
 
-		resp := newResp(
-			withRespHeader("Cache-Control", "public, max-age=120"),
-			withRespBody(strings.NewReader("response body")))
+		resp := (&testResponse{
+			Header: http.Header{
+				"Cache-Control": []string{"public, max-age=120"},
+			},
+			Body: []byte("response body"),
+		}).HTTPResponse(req)
+		defer func() { _ = resp.Body.Close() }()
 
 		store := &dummyStore{}
 
@@ -1814,14 +2078,21 @@ func BenchmarkClient_Do(b *testing.B) {
 	})
 
 	b.Run("uncacheable request", func(b *testing.B) {
-		req := newReq(
-			withReqMethod("QUERY"),
-			withReqHeader("Cache-Control", "no-cache"),
-			withReqBody(strings.NewReader("request body")))
+		req := (&testRequest{
+			Method: "QUERY",
+			Header: http.Header{
+				"Cache-Control": []string{"no-cache"},
+			},
+			Body: []byte("request body"),
+		}).HTTPRequest()
 
-		resp := newResp(
-			withRespHeader("Cache-Control", "public, max-age=120"),
-			withRespBody(strings.NewReader("response body")))
+		resp := (&testResponse{
+			Header: http.Header{
+				"Cache-Control": []string{"public, max-age=120"},
+			},
+			Body: []byte("response body"),
+		}).HTTPResponse(req)
+		defer func() { _ = resp.Body.Close() }()
 
 		store := &testStore{
 			failOnGet:   true,
@@ -1856,14 +2127,21 @@ func BenchmarkClient_Do(b *testing.B) {
 	})
 
 	b.Run("uncacheable response", func(b *testing.B) {
-		req := newReq(
-			withReqMethod("QUERY"),
-			withReqHeader("Cache-Control", "no-cache"),
-			withReqBody(strings.NewReader("request body")))
+		req := (&testRequest{
+			Method: "QUERY",
+			Header: http.Header{
+				"Cache-Control": []string{"no-cache"},
+			},
+			Body: []byte("request body"),
+		}).HTTPRequest()
 
-		resp := newResp(
-			withRespHeader("Cache-Control", "private"),
-			withRespBody(strings.NewReader("response body")))
+		resp := (&testResponse{
+			Header: http.Header{
+				"Cache-Control": []string{"private"},
+			},
+			Body: []byte("response body"),
+		}).HTTPResponse(req)
+		defer func() { _ = resp.Body.Close() }()
 
 		store := &testStore{
 			failOnGet:   true,
