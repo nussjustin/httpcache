@@ -121,6 +121,7 @@ var DefaultHeuristicallyCacheableStatusCodes = []int{
 var DefaultRequestMethodsWithoutBody = []string{
 	"GET",
 	"HEAD",
+	"OPTIONS",
 }
 
 // AllowsStoringResponse checks if the given response data can be cached.
