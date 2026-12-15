@@ -129,7 +129,7 @@ func CalculateFreshness(
 func CalculateFreshnessLifetime(
 	privateCache bool,
 	date time.Time,
-	expires time.Time,
+	expires Opt[time.Time],
 	maxAge Opt[time.Duration],
 	sMaxAge Opt[time.Duration],
 	heuristicFreshnessLifetime Opt[time.Duration],
@@ -152,8 +152,8 @@ func CalculateFreshnessLifetime(
 	// If the Expires response header field (Section 5.3) is present, use its value minus the value of the Date
 	// response header field (using the time the message was received if it is not present, as per Section 6.6.1
 	// of [HTTP]), or
-	if !expires.IsZero() {
-		return expires.Sub(date), true
+	if expires.Valid {
+		return expires.Value.Sub(date), true
 	}
 
 	// Otherwise, no explicit expiration time is present in the response. A heuristic freshness lifetime might be

@@ -1668,7 +1668,7 @@ func TestCalculateFreshnessLifetime(t *testing.T) {
 	type args struct {
 		privateCache               bool
 		date                       time.Time
-		expires                    time.Time
+		expires                    httpcache.Opt[time.Time]
 		maxAge                     httpcache.Opt[time.Duration]
 		sMaxAge                    httpcache.Opt[time.Duration]
 		heuristicFreshnessLifetime httpcache.Opt[time.Duration]
@@ -1711,7 +1711,7 @@ func TestCalculateFreshnessLifetime(t *testing.T) {
 			args: args{
 				privateCache: true,
 				date:         time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
-				expires:      time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC),
+				expires:      OptValue(time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC)),
 			},
 			want:   time.Minute,
 			wantOk: true,
@@ -1720,9 +1720,29 @@ func TestCalculateFreshnessLifetime(t *testing.T) {
 			name: `no s-maxage, no max-age, expires, shared`,
 			args: args{
 				date:    time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
-				expires: time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC),
+				expires: OptValue(time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC)),
 			},
 			want:   time.Minute,
+			wantOk: true,
+		},
+
+		{
+			name: `no s-maxage, no max-age, zero expires`,
+			args: args{
+				privateCache: true,
+				date:         time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
+				expires:      OptValue(time.Time{}),
+			},
+			want:   (time.Time{}).Sub(time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC)),
+			wantOk: true,
+		},
+		{
+			name: `no s-maxage, no max-age, zero expires, shared`,
+			args: args{
+				date:    time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
+				expires: OptValue(time.Time{}),
+			},
+			want:   (time.Time{}).Sub(time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC)),
 			wantOk: true,
 		},
 
@@ -1731,7 +1751,7 @@ func TestCalculateFreshnessLifetime(t *testing.T) {
 			args: args{
 				privateCache: true,
 				date:         time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
-				expires:      time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC),
+				expires:      OptValue(time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC)),
 				maxAge:       OptValue(5 * time.Second),
 			},
 			want:   5 * time.Second,
@@ -1741,7 +1761,7 @@ func TestCalculateFreshnessLifetime(t *testing.T) {
 			name: `no s-maxage, max-age, expires, shared`,
 			args: args{
 				date:    time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
-				expires: time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC),
+				expires: OptValue(time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC)),
 				maxAge:  OptValue(5 * time.Second),
 			},
 			want:   5 * time.Second,
@@ -1753,7 +1773,7 @@ func TestCalculateFreshnessLifetime(t *testing.T) {
 			args: args{
 				privateCache: true,
 				date:         time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
-				expires:      time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC),
+				expires:      OptValue(time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC)),
 				maxAge:       OptValue(5 * time.Second),
 				sMaxAge:      OptValue(10 * time.Second),
 			},
@@ -1764,7 +1784,7 @@ func TestCalculateFreshnessLifetime(t *testing.T) {
 			name: `s-maxage, max-age, expires, shared`,
 			args: args{
 				date:    time.Date(2006, time.January, 2, 15, 0o4, 0o5, 0, time.UTC),
-				expires: time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC),
+				expires: OptValue(time.Date(2006, time.January, 2, 15, 0o5, 0o5, 0, time.UTC)),
 				maxAge:  OptValue(5 * time.Second),
 				sMaxAge: OptValue(10 * time.Second),
 			},

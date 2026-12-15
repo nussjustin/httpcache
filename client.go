@@ -114,7 +114,7 @@ func (c *Client) do(req *http.Request) (resp *http.Response, status Status, err 
 
 		date, _ := http.ParseTime(stored.Header.Get("Date"))
 
-		var expires time.Time
+		var expires Opt[time.Time]
 
 		if expiresValues := stored.Header["Expires"]; len(expiresValues) > 0 {
 			// From https://www.rfc-editor.org/rfc/rfc9111#name-calculating-freshness-lifet
@@ -122,7 +122,15 @@ func (c *Client) do(req *http.Request) (resp *http.Response, status Status, err 
 			// When there is more than one value present for a given directive (e.g., two Expires header field lines or
 			// multiple Cache-Control: max-age directives), either the first occurrence should be used or the response
 			// should be considered stale.
-			expires, _ = ParseExpires(expiresValues[0])
+			parsed, err := ParseExpires(expiresValues[0])
+			if err != nil {
+				// From https://www.rfc-editor.org/info/rfc9111/#section-5.3
+				//
+				// A cache recipient MUST interpret invalid date formats, especially the value "0", as representing a time
+				// in the past (i.e., "already expired").
+				parsed = time.Time{}
+			}
+			expires.Value, expires.Valid = parsed, true
 		}
 
 		respDirectives, _ := c.Config.ParseResponseDirectives(stored.Header)
@@ -147,7 +155,9 @@ func (c *Client) do(req *http.Request) (resp *http.Response, status Status, err 
 			reqDirectives.MaxAge,
 			reqDirectives.MaxStale)
 
-		status.TTL = freshnessLifetime - age
+		if freshness != FreshnessExpired {
+			status.TTL = freshnessLifetime - age
+		}
 
 		switch freshness {
 		case FreshnessExpired:

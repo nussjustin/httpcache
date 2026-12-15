@@ -100,7 +100,24 @@ func (e *storeEntry) freshness(
 ) httpcache.Freshness {
 	age := e.age()
 	date, _ := http.ParseTime(e.resp.Header.Get("Date"))
-	expires, _ := httpcache.ParseExpires(e.resp.Header.Get("Expires"))
+
+	var expires httpcache.Opt[time.Time]
+	if expiresValues := e.resp.Header["Expires"]; len(expiresValues) > 0 {
+		// From https://www.rfc-editor.org/rfc/rfc9111#name-calculating-freshness-lifet
+		//
+		// When there is more than one value present for a given directive (e.g., two Expires header field lines or
+		// multiple Cache-Control: max-age directives), either the first occurrence should be used or the response
+		// should be considered stale.
+		parsed, err := httpcache.ParseExpires(expiresValues[0])
+		if err != nil {
+			// From https://www.rfc-editor.org/info/rfc9111/#section-5.3
+			//
+			// A cache recipient MUST interpret invalid date formats, especially the value "0", as representing a time
+			// in the past (i.e., "already expired").
+			parsed = time.Time{}
+		}
+		expires.Value, expires.Valid = parsed, true
+	}
 
 	respDirectives, _ := httpcache.ParseResponseDirectives(e.resp.Header.Get("Cache-Control"))
 

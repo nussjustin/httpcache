@@ -240,6 +240,8 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 		wantInvalidatedGroups []string
 		wantStored            bool
 		wantTTL               time.Duration
+
+		before func(tx *transaction, start time.Time)
 	}
 
 	type testCase struct {
@@ -786,6 +788,69 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded: httpcache.ForwardedReasonStale,
+					wantStored:    true,
+				},
+			},
+		},
+		{
+			name: "expires header",
+			txs: []transaction{
+				{
+					origReq: &testRequest{},
+
+					forwardedReq: &testRequest{},
+					forwardedReqResp: &testResponse{
+						Header: http.Header{
+							"Cache-Control": []string{"public"},
+						},
+					},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
+
+					before: func(tx *transaction, start time.Time) {
+						tx.forwardedReqResp.Header.Set("Expires", start.Add(time.Hour).UTC().Format(http.TimeFormat))
+					},
+				},
+				{
+					origReq: &testRequest{},
+
+					restoredResp: &testResponse{
+						Header: http.Header{
+							"Age":           []string{"60"},
+							"Cache-Control": []string{"public"},
+						},
+					},
+
+					wantDetail: "hit",
+					wantHit:    true,
+					wantTTL:    time.Hour - time.Minute,
+
+					before: func(tx *transaction, start time.Time) {
+						tx.restoredResp.Header.Set("Expires", start.Add(time.Hour).UTC().Format(http.TimeFormat))
+					},
+				},
+			},
+		},
+		{
+			name: "invalid expires header",
+			txs: []transaction{
+				{
+					origReq: &testRequest{},
+
+					forwardedReq:     &testRequest{},
+					forwardedReqResp: &testResponse{Header: http.Header{"Cache-Control": []string{"public"}, "Expires": []string{"0"}}},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
+					wantStored:    true,
+				},
+				{
+					origReq: &testRequest{},
+
+					forwardedReq:     &testRequest{},
+					forwardedReqResp: &testResponse{Header: http.Header{"Cache-Control": []string{"public"}, "Expires": []string{"0"}}},
+
+					wantForwarded: httpcache.ForwardedReasonMiss,
 					wantStored:    true,
 				},
 			},
@@ -1802,6 +1867,12 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 				}
 
 				var sharedStore memstore.Store
+
+				for _, tx := range tt.txs {
+					if tx.before != nil {
+						tx.before(&tx, time.Now())
+					}
+				}
 
 				for i, tx := range tt.txs {
 					store := &testStore{
