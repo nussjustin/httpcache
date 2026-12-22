@@ -13,6 +13,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/nussjustin/httpcache"
+	"github.com/nussjustin/httpcache/httpcacheutil"
 )
 
 type reqOpt func(*httpcache.RequestData)
@@ -193,7 +194,8 @@ type doInvalidate struct {
 var _ storeOperation = doInvalidate{}
 
 type doInvalidateArgs struct {
-	url string
+	origin httpcacheutil.Origin
+	url    string
 }
 
 type doInvalidateWant struct {
@@ -206,7 +208,7 @@ func (d doInvalidate) do(tb testing.TB, s httpcache.Store) {
 		tb.Fatalf("invalid URL %q: %s", d.args.url, err)
 	}
 
-	gotErr := s.Invalidate(tb.Context(), *url_)
+	gotErr := s.Invalidate(tb.Context(), d.args.origin, *url_)
 	if !errors.Is(d.want.err, gotErr) {
 		tb.Errorf("Invalidate() err mismatch: got %v, want %v", gotErr, d.want.err)
 	}
@@ -220,6 +222,7 @@ type doInvalidateGroups struct {
 var _ storeOperation = doInvalidateGroups{}
 
 type doInvalidateGroupsArgs struct {
+	origin httpcacheutil.Origin
 	groups []string
 }
 
@@ -228,7 +231,7 @@ type doInvalidateGroupsWant struct {
 }
 
 func (d doInvalidateGroups) do(tb testing.TB, s httpcache.Store) {
-	gotErr := s.InvalidateGroups(tb.Context(), d.args.groups...)
+	gotErr := s.InvalidateGroups(tb.Context(), d.args.origin, d.args.groups...)
 	if !errors.Is(d.want.err, gotErr) {
 		tb.Errorf("InvalidateGroups() err mismatch: got %v, want %v", gotErr, d.want.err)
 	}
@@ -1196,7 +1199,8 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 				},
 				doInvalidate{
 					args: doInvalidateArgs{
-						url: "https://example.com/path-1",
+						origin: httpcacheutil.Origin{Scheme: "https", Host: "example.com", Port: 443},
+						url:    "https://example.com/path-1",
 					},
 				},
 				doGet{
@@ -1221,7 +1225,7 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 			},
 		},
 		{
-			name: "set + invalidate with explicit port + miss",
+			name: "set + invalidate with implicit port + miss",
 			ops: []storeOperation{
 				doSet{
 					args: doSetArgs{
@@ -1235,7 +1239,8 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 				},
 				doInvalidate{
 					args: doInvalidateArgs{
-						url: "https://example.com:443/path",
+						origin: httpcacheutil.Origin{Scheme: "https", Host: "example.com", Port: 443},
+						url:    "https://example.com:443/path",
 					},
 				},
 				doGet{
@@ -1248,7 +1253,7 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 			},
 		},
 		{
-			name: "set + invalidate with implicit port + miss",
+			name: "set + invalidate with explicit port + miss",
 			ops: []storeOperation{
 				doSet{
 					args: doSetArgs{
@@ -1262,7 +1267,8 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 				},
 				doInvalidate{
 					args: doInvalidateArgs{
-						url: "https://example.com/path",
+						origin: httpcacheutil.Origin{Scheme: "https", Host: "example.com", Port: 443},
+						url:    "https://example.com/path",
 					},
 				},
 				doGet{
@@ -1270,6 +1276,39 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 						req: newReq(
 							withReqMethod("GET"),
 							withReqUrl("https://example.com:443/path")),
+					},
+				},
+			},
+		},
+		{
+			name: "set + invalidate for other origin + hit",
+			ops: []storeOperation{
+				doSet{
+					args: doSetArgs{
+						req: newReq(
+							withReqMethod("GET"),
+							withReqUrl("https://example.com/path")),
+						resp: newResp(
+							withRespHeader("Cache-Control", "max-age=120"),
+							withRespBody(`response body 1`)),
+					},
+				},
+				doInvalidate{
+					args: doInvalidateArgs{
+						origin: httpcacheutil.Origin{Scheme: "https", Host: "example.org", Port: 443},
+						url:    "https://example.com/path",
+					},
+				},
+				doGet{
+					args: doGetArgs{
+						req: newReq(
+							withReqMethod("GET"),
+							withReqUrl("https://example.com/path")),
+					},
+					want: doGetWant{
+						resp: newResp(
+							withRespHeader("Cache-Control", "max-age=120"),
+							withRespBody(`response body 1`)),
 					},
 				},
 			},
@@ -1551,6 +1590,7 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 				},
 				doInvalidateGroups{
 					args: doInvalidateGroupsArgs{
+						origin: httpcacheutil.Origin{Scheme: "https", Host: "example.com", Port: 443},
 						groups: []string{"group-a", "group-b"},
 					},
 				},
@@ -1585,6 +1625,42 @@ func TestStore(t *testing.T, cfg TestStoreOpts, f func() httpcache.Store) {
 						resp: newResp(
 							withRespHeader("Cache-Control", "max-age=120"),
 							withRespHeader("Cache-Groups", `"group-c", "group-d"`),
+							withRespBody(`response body`)),
+					},
+				},
+			},
+		})
+
+		tests = append(tests, testCase{
+			name: "set + invalidate groups for other origin + hits",
+			ops: []storeOperation{
+				doSet{
+					args: doSetArgs{
+						req: newReq(
+							withReqMethod("GET"),
+							withReqUrl("https://example.com/a")),
+						resp: newResp(
+							withRespHeader("Cache-Control", "max-age=120"),
+							withRespHeader("Cache-Groups", `"group-a"`),
+							withRespBody(`response body`)),
+					},
+				},
+				doInvalidateGroups{
+					args: doInvalidateGroupsArgs{
+						origin: httpcacheutil.Origin{Scheme: "https", Host: "example.org", Port: 443},
+						groups: []string{"group-a"},
+					},
+				},
+				doGet{
+					args: doGetArgs{
+						req: newReq(
+							withReqMethod("GET"),
+							withReqUrl("https://example.com/a")),
+					},
+					want: doGetWant{
+						resp: newResp(
+							withRespHeader("Cache-Control", "max-age=120"),
+							withRespHeader("Cache-Groups", `"group-a"`),
 							withRespBody(`response body`)),
 					},
 				},

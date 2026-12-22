@@ -291,7 +291,7 @@ func (c *Client) invalidate(req *http.Request, resp *http.Response) error {
 		}
 	}
 
-	return c.Store.Invalidate(req.Context(), urls...)
+	return c.Store.Invalidate(req.Context(), origin, urls...)
 }
 
 func (c *Client) invalidateGroups(req *http.Request, resp *http.Response) error {
@@ -304,7 +304,9 @@ func (c *Client) invalidateGroups(req *http.Request, resp *http.Response) error 
 		return err
 	}
 
-	return c.Store.InvalidateGroups(req.Context(), groups...)
+	origin := httpcacheutil.MustOriginFromURL(*req.URL)
+
+	return c.Store.InvalidateGroups(req.Context(), origin, groups...)
 }
 
 // Store defines the interface used by [Client] for storing and retrieving responses.
@@ -332,13 +334,13 @@ type Store interface {
 	// request.
 	//
 	// [Client] currently ignores the returned error.
-	Invalidate(ctx context.Context, urls ...url.URL) error
+	Invalidate(ctx context.Context, origin httpcacheutil.Origin, urls ...url.URL) error
 
 	// InvalidateGroups is called when one or more cache groups should be invalidated as result of a non-error response
 	// to an unsafe request.
 	//
 	// [Client] currently ignores the returned error.
-	InvalidateGroups(ctx context.Context, groups ...string) error
+	InvalidateGroups(ctx context.Context, origin httpcacheutil.Origin, groups ...string) error
 
 	// Set stores the given response in the cache.
 	//

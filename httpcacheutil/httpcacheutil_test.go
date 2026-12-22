@@ -272,3 +272,50 @@ func TestOrigin_Same(t *testing.T) {
 		})
 	}
 }
+
+func TestOrigin_String(t *testing.T) {
+	tests := []struct {
+		name   string
+		origin httpcacheutil.Origin
+		want   string
+	}{
+		{
+			name:   "domain with custom port",
+			origin: httpcacheutil.Origin{Scheme: "https", Host: "example.com", Port: 1443},
+			want:   "https://example.com:1443",
+		},
+		{
+			name:   "domain with default port",
+			origin: httpcacheutil.Origin{Scheme: "https", Host: "example.com", Port: 443},
+			want:   "https://example.com",
+		},
+		{
+			name:   "IPv4 address with custom port",
+			origin: httpcacheutil.Origin{Scheme: "https", Host: "127.0.0.1", Port: 1443},
+			want:   "https://127.0.0.1:1443",
+		},
+		{
+			name:   "IPv4 address with default port",
+			origin: httpcacheutil.Origin{Scheme: "https", Host: "127.0.0.1", Port: 443},
+			want:   "https://127.0.0.1",
+		},
+		{
+			name:   "IPv6 address with custom port",
+			origin: httpcacheutil.Origin{Scheme: "https", Host: "2001:db8::1", Port: 1443},
+			want:   "https://[2001:db8::1]:1443",
+		},
+		{
+			name:   "IPv6 address with default port",
+			origin: httpcacheutil.Origin{Scheme: "https", Host: "2001:db8::1", Port: 443},
+			want:   "https://[2001:db8::1]",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.origin.String(); got != tt.want {
+				t.Errorf("Origin.String() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

@@ -217,20 +217,18 @@ func (m *Store) Get(_ context.Context, req *httpcache.RequestData) (resp *httpca
 }
 
 // Invalidate implements the [github.com/nussjustin/httpcache.Store.Invalidate] method.
-func (m *Store) Invalidate(_ context.Context, urls ...url.URL) error {
+func (m *Store) Invalidate(_ context.Context, origin httpcacheutil.Origin, urls ...url.URL) error {
 	m.entriesMu.Lock()
 	defer m.entriesMu.Unlock()
 
 	for _, url_ := range urls {
-		m.invalidateOneLocked(url_)
+		m.invalidateOneLocked(origin, url_)
 	}
 
 	return nil
 }
 
-func (m *Store) invalidateOneLocked(url_ url.URL) {
-	origin := httpcacheutil.MustOriginFromURL(url_)
-
+func (m *Store) invalidateOneLocked(origin httpcacheutil.Origin, url_ url.URL) {
 	escapedPath := url_.EscapedPath()
 
 	for key, entries := range m.entries {
@@ -253,22 +251,22 @@ func (m *Store) invalidateOneLocked(url_ url.URL) {
 }
 
 // InvalidateGroups implements the [github.com/nussjustin/httpcache.Store.InvalidateGroups] method.
-func (m *Store) InvalidateGroups(_ context.Context, groups ...string) error {
+func (m *Store) InvalidateGroups(_ context.Context, origin httpcacheutil.Origin, groups ...string) error {
 	m.entriesMu.Lock()
 	defer m.entriesMu.Unlock()
 
 	for _, group := range groups {
-		m.invalidateOneGroupLocked(group)
+		m.invalidateOneGroupLocked(origin, group)
 	}
 
 	return nil
 }
 
-func (m *Store) invalidateOneGroupLocked(group string) {
+func (m *Store) invalidateOneGroupLocked(origin httpcacheutil.Origin, group string) {
 	for key, entries := range m.entries {
 		m.entries[key] = slices.DeleteFunc(entries, func(entry *storeEntry) bool {
 			_, ok := entry.groups[group]
-			return ok
+			return ok && origin.Same(entry.origin)
 		})
 	}
 

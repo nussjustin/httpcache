@@ -160,3 +160,20 @@ func MustOriginFromURL(u url.URL) Origin {
 func (o Origin) Same(other Origin) bool {
 	return o.Scheme == other.Scheme && o.Host == other.Host && o.Port == other.Port
 }
+
+// String returns the origin in the format scheme://host or scheme://host:port if the port is not the default for the
+// scheme.
+func (o Origin) String() string {
+	host := o.Host
+	if !strings.HasPrefix(o.Host, "[") && strings.IndexByte(host, ':') != -1 {
+		host = "[" + host + "]"
+	}
+
+	for scheme, port := range defaultPort {
+		if o.Scheme == scheme && o.Port == port {
+			return fmt.Sprintf("%s://%s", o.Scheme, host)
+		}
+	}
+
+	return fmt.Sprintf("%s://%s:%d", o.Scheme, host, o.Port)
+}

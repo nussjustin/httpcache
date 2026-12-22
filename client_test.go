@@ -18,6 +18,7 @@ import (
 
 	"github.com/nussjustin/httpcache"
 	"github.com/nussjustin/httpcache/httpcachestore/memstore"
+	"github.com/nussjustin/httpcache/httpcacheutil"
 )
 
 func headerEqual(a, b http.Header) bool {
@@ -66,8 +67,8 @@ type testStore struct {
 	wrapped           httpcache.Store
 	failOnGet         bool
 	failOnStore       bool
-	invalidated       []string
-	invalidatedGroups []string
+	invalidated       map[string][]string
+	invalidatedGroups map[string][]string
 	stored            int
 }
 
@@ -86,16 +87,22 @@ func (t *testStore) Get(ctx context.Context, req *httpcache.RequestData) (resp *
 	return
 }
 
-func (t *testStore) Invalidate(ctx context.Context, urls ...url.URL) error {
+func (t *testStore) Invalidate(ctx context.Context, origin httpcacheutil.Origin, urls ...url.URL) error {
 	for _, u := range urls {
-		t.invalidated = append(t.invalidated, u.String())
+		if t.invalidated == nil {
+			t.invalidated = make(map[string][]string)
+		}
+		t.invalidated[origin.String()] = append(t.invalidated[origin.String()], u.String())
 	}
-	return t.wrapped.Invalidate(ctx, urls...)
+	return t.wrapped.Invalidate(ctx, origin, urls...)
 }
 
-func (t *testStore) InvalidateGroups(ctx context.Context, groups ...string) error {
-	t.invalidatedGroups = append(t.invalidatedGroups, groups...)
-	return t.wrapped.InvalidateGroups(ctx, groups...)
+func (t *testStore) InvalidateGroups(ctx context.Context, origin httpcacheutil.Origin, groups ...string) error {
+	if t.invalidatedGroups == nil {
+		t.invalidatedGroups = make(map[string][]string)
+	}
+	t.invalidatedGroups[origin.String()] = append(t.invalidatedGroups[origin.String()], groups...)
+	return t.wrapped.InvalidateGroups(ctx, origin, groups...)
 }
 
 func (t *testStore) Set(ctx context.Context, req *httpcache.RequestData, resp *httpcache.ResponseData) (detail string, err error) {
@@ -236,8 +243,8 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 		wantForwarded         httpcache.ForwardedReason
 		wantForwardedStatus   int
 		wantHit               bool
-		wantInvalidated       []string
-		wantInvalidatedGroups []string
+		wantInvalidated       map[string][]string
+		wantInvalidatedGroups map[string][]string
 		wantStored            bool
 		wantTTL               time.Duration
 
@@ -985,7 +992,7 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded:   httpcache.ForwardedReasonMethod,
-					wantInvalidated: []string{"https://localhost/"},
+					wantInvalidated: map[string][]string{"https://localhost": {"https://localhost/"}},
 				},
 			},
 		},
@@ -1010,7 +1017,7 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded:   httpcache.ForwardedReasonMiss,
-					wantInvalidated: []string{"https://localhost/"},
+					wantInvalidated: map[string][]string{"https://localhost": {"https://localhost/"}},
 					wantStored:      true,
 				},
 			},
@@ -1432,7 +1439,7 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					forwardedReqResp: &testResponse{},
 
 					wantForwarded:   httpcache.ForwardedReasonMethod,
-					wantInvalidated: []string{"https://localhost/"},
+					wantInvalidated: map[string][]string{"https://localhost": {"https://localhost/"}},
 				},
 				{
 					origReq: &testRequest{},
@@ -1466,7 +1473,7 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded:   httpcache.ForwardedReasonMiss,
-					wantInvalidated: []string{"https://localhost/"},
+					wantInvalidated: map[string][]string{"https://localhost": {"https://localhost/"}},
 					wantStored:      true,
 				},
 			},
@@ -1509,12 +1516,14 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded: httpcache.ForwardedReasonMethod,
-					wantInvalidated: []string{
-						"https://localhost/",
-						"https://localhost/content-location-1",
-						"https://localhost/content-location-2",
-						"https://localhost/location-1",
-						"https://localhost/location-2",
+					wantInvalidated: map[string][]string{
+						"https://localhost": {
+							"https://localhost/",
+							"https://localhost/content-location-1",
+							"https://localhost/content-location-2",
+							"https://localhost/location-1",
+							"https://localhost/location-2",
+						},
 					},
 				},
 				{
@@ -1572,10 +1581,12 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded: httpcache.ForwardedReasonMethod,
-					wantInvalidated: []string{
-						"https://localhost/",
-						"https://localhost/content-location-2",
-						"https://localhost/location-2",
+					wantInvalidated: map[string][]string{
+						"https://localhost": {
+							"https://localhost/",
+							"https://localhost/content-location-2",
+							"https://localhost/location-2",
+						},
 					},
 				},
 				{
@@ -1632,10 +1643,12 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded: httpcache.ForwardedReasonMethod,
-					wantInvalidated: []string{
-						"https://localhost/",
-						"https://localhost/location-1",
-						"https://localhost:443/location-2",
+					wantInvalidated: map[string][]string{
+						"https://localhost": {
+							"https://localhost/",
+							"https://localhost/location-1",
+							"https://localhost:443/location-2",
+						},
 					},
 				},
 				{
@@ -1704,8 +1717,8 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded:         httpcache.ForwardedReasonMethod,
-					wantInvalidated:       []string{"https://localhost/"},
-					wantInvalidatedGroups: []string{"group-a", "group-b"},
+					wantInvalidated:       map[string][]string{"https://localhost": {"https://localhost/"}},
+					wantInvalidatedGroups: map[string][]string{"https://localhost": {"group-a", "group-b"}},
 				},
 			},
 		},
@@ -1727,8 +1740,8 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded:         httpcache.ForwardedReasonMiss,
-					wantInvalidated:       []string{"https://localhost/"},
-					wantInvalidatedGroups: []string{"group-a", "group-b"},
+					wantInvalidated:       map[string][]string{"https://localhost": {"https://localhost/"}},
+					wantInvalidatedGroups: map[string][]string{"https://localhost": {"group-a", "group-b"}},
 					wantStored:            true,
 				},
 			},
@@ -1752,7 +1765,7 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded:   httpcache.ForwardedReasonMethod,
-					wantInvalidated: []string{"https://localhost/"},
+					wantInvalidated: map[string][]string{"https://localhost": {"https://localhost/"}},
 				},
 			},
 		},
@@ -1775,7 +1788,7 @@ func testClientDo(t *testing.T, withCacheStatus bool) {
 					},
 
 					wantForwarded:   httpcache.ForwardedReasonMethod,
-					wantInvalidated: []string{"https://localhost/"},
+					wantInvalidated: map[string][]string{"https://localhost": {"https://localhost/"}},
 				},
 			},
 		},
@@ -2051,11 +2064,11 @@ func (s *dummyStore) Get(_ context.Context, _ *httpcache.RequestData) (*httpcach
 	return s.resp, "", nil
 }
 
-func (s *dummyStore) Invalidate(_ context.Context, _ ...url.URL) error {
+func (s *dummyStore) Invalidate(_ context.Context, _ httpcacheutil.Origin, _ ...url.URL) error {
 	return nil
 }
 
-func (s *dummyStore) InvalidateGroups(_ context.Context, _ ...string) error {
+func (s *dummyStore) InvalidateGroups(_ context.Context, _ httpcacheutil.Origin, _ ...string) error {
 	return nil
 }
 
