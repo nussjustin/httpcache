@@ -173,7 +173,6 @@ func (c *Client) do(req *http.Request) (resp *http.Response, status Status, err 
 			etag := stored.Header.Get("Etag")
 			lastModified := stored.Header.Get("Last-Modified")
 
-			// Avoid cloning request if we do not modify it
 			if etag != "" || lastModified != "" {
 				if etag != "" {
 					req.Header.Set("If-None-Match", strings.TrimPrefix(etag, "W/"))
